@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0b0e14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Heatmap">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<title>Heatmap sổ lệnh + bong bóng</title>
+<style>
+:root{--bg:#0b0e14;--panel:#121722;--ink:#e6e9ef;--mut:#8a93a6;--line:#232a38;--buy:#22c58b;--sell:#ff4d5e;--acc:#ffb020}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);-webkit-user-select:none;user-select:none;touch-action:manipulation}
+header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line)}
+header b{font-size:15px}
+label{display:flex;gap:6px;align-items:center;color:var(--mut);font-size:13px}
+select,input,button{background:#0d121b;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font:inherit;font-size:13px}
+input[type=text]{width:100px;text-transform:uppercase}
+input[type=number]{width:80px}
+input[type=range]{width:90px;padding:0}
+button{cursor:pointer}button:hover{border-color:#3a4458}
+button.on{background:var(--acc);color:#111;border-color:var(--acc)}
+#st{margin-left:auto;font-size:12px;color:var(--mut)}
+#ctl{display:contents}#cfg{display:none}
+@media (max-width:760px){header{gap:6px 8px;padding:6px 8px}header b{font-size:14px}#cfg{display:inline-block}#ctl{display:none;width:100%;flex-wrap:wrap;gap:8px}#ctl.open{display:flex}#st{font-size:11px}#legend{font-size:11px}select,input,button{font-size:16px;padding:6px 8px}input[type=range]{width:110px}}
+#st .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#666;margin-right:5px;vertical-align:middle}
+#wrap{position:relative;flex:1}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+#tip{position:absolute;pointer-events:none;background:rgba(10,13,20,.92);border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:12px;display:none;white-space:nowrap}
+#legend{position:absolute;left:10px;top:8px;font-size:12px;color:var(--mut);background:rgba(11,14,20,.7);padding:4px 8px;border-radius:6px}
+#legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 4px -1px 8px}
+</style>
+</head>
+<body>
+<header>
+  <b>Heatmap + bong bóng</b>
+  <button id="cfg" aria-label="Cài đặt">Cài đặt</button>
+  <div id="ctl">
+  <label>Thị trường <select id="mk"><option value="f">Binance Futures</option><option value="s">Binance Spot</option></select></label>
+  <label>Mã <input id="sym" type="text" value="BTCUSDT" list="syms"></label>
+  <datalist id="syms"><option>BTCUSDT</option><option>ETHUSDT</option><option>SOLUSDT</option><option>XAUUSDT</option><option>PAXGUSDT</option></datalist>
+  <button id="go">Kết nối</button>
+  <label>Bước giá <select id="bk"><option value="0">Tự động</option></select></label>
+  <label>Mỗi cột <select id="cm"><option value="500">0,5 giây</option><option value="1000" selected>1 giây</option><option value="2000">2 giây</option><option value="5000">5 giây</option></select></label>
+  <label>Độ rộng cột <input id="cw" type="range" min="1" max="12" value="3"></label>
+  <label>Độ sáng <input id="ct" type="range" min="1" max="20" value="8"></label>
+  <label>Bong bóng từ <input id="mb" type="number" step="any" value="0"></label>
+  <button id="ps">Tạm dừng</button>
+  </div>
+  <span id="st"><span class="dot" id="dot"></span><span id="stt">Chưa kết nối</span></span>
+</header>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="legend">Vùng sáng = lệnh chờ lớn<i style="background:var(--buy)"></i>mua chủ động<i style="background:var(--sell)"></i>bán chủ động<i style="background:#fff;border-radius:0;height:2px;width:14px;margin-bottom:3px"></i>giá</div>
+  <div id="tip"></div>
+</div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d'),wrap=$('wrap'),tip=$('tip');
+const MAXC=3600;
+let ws=null,book={b:new Map(),a:new Map()},synced=false,buf=[],lastU=0,mkt='f',sym='BTCUSDT',gen=0;
+let cols=[],cur=null,bucket=10,autoB=true,paused=false,cvd=0,lastTrade=null,priceDec=2,fallback=false,timer=null,mouse=null;
+
+const nice=v=>{const p=10**Math.floor(Math.log10(v));for(const m of [1,2,2.5,5,10])if(m*p>=v)return m*p;return 10*p};
+const fmt=(v,d)=>Number(v).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
+const fq=q=>q>=1e6?(q/1e6).toFixed(2)+'M':q>=1e3?(q/1e3).toFixed(1)+'K':q>=10?q.toFixed(1):q.toFixed(3);
+function status(t,c){$('stt').textContent=t;$('dot').style.background=c||'#666'}
+
+function urls(){
+  const s=sym.toLowerCase();
+  if(mkt==='f')return{ws:`wss://fstream.binance.com/stream?streams=${s}@depth@100ms/${s}@aggTrade`,wsP:`wss://fstream.binance.com/stream?streams=${s}@depth20@100ms/${s}@aggTrade`,rest:`https://fapi.binance.com/fapi/v1/depth?symbol=${sym}&limit=1000`};
+  return{ws:`wss://stream.binance.com:9443/stream?streams=${s}@depth@100ms/${s}@aggTrade`,wsP:`wss://stream.binance.com:9443/stream?streams=${s}@depth20@100ms/${s}@aggTrade`,rest:`https://api.binance.com/api/v3/depth?symbol=${sym}&limit=5000`};
+}
+
+function reset(){book={b:new Map(),a:new Map()};synced=false;buf=[];lastU=0;cols=[];cur=null;cvd=0;lastTrade=null;fallback=false}
+
+function connect(){
+  gen++;const my=gen;
+  if(ws){try{ws.close()}catch(e){}}
+  clearInterval(timer);
+  mkt=$('mk').value;sym=$('sym').value.trim().toUpperCase()||'BTCUSDT';$('sym').value=sym;
+  reset();status('Đang kết nối '+sym+'…','#ffb020');
+  const u=urls();
+  ws=new WebSocket(u.ws);
+  ws.onopen=()=>{if(my!==gen)return;status('Đang tải sổ lệnh…','#ffb020');snapshot(my)};
+  ws.onmessage=e=>{if(my!==gen)return;onMsg(JSON.parse(e.data))};
+  ws.onerror=()=>{if(my!==gen)return;status('Lỗi kết nối. Kiểm tra mã hoặc mạng','#ff4d5e')};
+  ws.onclose=()=>{if(my!==gen)return;status('Mất kết nối, thử lại sau 3 giây…','#ff4d5e');setTimeout(()=>{if(my===gen)connect()},3000)};
+  timer=setInterval(()=>{if(my===gen)tick()},+$('cm').value);
+}
+
+async function snapshot(my){
+  try{
+    const r=await fetch(urls().rest);
+    const j=await r.json();
+    if(my!==gen)return;
+    if(!j.bids){status('Không có mã '+sym+' trên thị trường này','#ff4d5e');return}
+    book.b=new Map(j.bids.map(([p,q])=>[p,+q]));book.a=new Map(j.asks.map(([p,q])=>[p,+q]));
+    lastU=j.lastUpdateId;
+    priceDec=Math.max(0,(j.bids[0][0].split('.')[1]||'').replace(/0+$/,'').length);
+    synced=true;
+    for(const ev of buf)applyDiff(ev);buf=[];
+    setAutoBucket();
+    status(sym+' · trực tiếp','#22c58b');
+  }catch(e){
+    if(my!==gen)return;
+    fallback=true;synced=true;
+    status(sym+' · chỉ 20 mức giá gần nhất (không tải được sổ lệnh đầy đủ)','#ffb020');
+    try{ws.onclose=null;ws.close()}catch(_){}
+    ws=new WebSocket(urls().wsP);
+    ws.onmessage=e=>{if(my!==gen)return;onMsg(JSON.parse(e.data))};
+    ws.onclose=()=>{if(my!==gen)return;setTimeout(()=>{if(my===gen)connect()},3000)};
+  }
+}
+
+function setAutoBucket(){
+  const m=mid();if(!m)return;
+  const opts=[];const base=nice(m*0.00005);
+  for(const k of [1,2,5,10,20,50])opts.push(+(base*k).toPrecision(6));
+  const sel=$('bk');const keep=sel.value;
+  sel.innerHTML='<option value="0">Tự động</option>'+opts.map(v=>`<option value="${v}">${v}</option>`).join('');
+  sel.value=opts.map(String).includes(keep)?keep:'0';
+  autoB=sel.value==='0';bucket=autoB?nice(m*0.0001):+sel.value;
+}
+
+function applyDiff(d){
+  if(d.u<=lastU)return;
+  if(mkt==='f'){if(lastU&&d.pu!==undefined&&d.pu!==lastU&&d.U>lastU+1){resync();return}}
+  else if(d.U>lastU+1){resync();return}
+  for(const [p,q] of d.b){const v=+q;v?book.b.set(p,v):book.b.delete(p)}
+  for(const [p,q] of d.a){const v=+q;v?book.a.set(p,v):book.a.delete(p)}
+  lastU=d.u;
+}
+function resync(){synced=false;buf=[];snapshot(gen)}
+
+function onMsg(m){
+  const d=m.data,s=m.stream||'';
+  if(s.includes('aggTrade'))return trade(d);
+  if(s.includes('depth20')){book.b=new Map(d.b||d.bids);book.a=new Map(d.a||d.asks);for(const k of ['b','a'])for(const [p,q] of book[k])book[k].set(p,+q);if(!priceDec&&(d.b||d.bids)[0])priceDec=((d.b||d.bids)[0][0].split('.')[1]||'').replace(/0+$/,'').length;return}
+  if(!synced){buf.push(d);return}
+  applyDiff(d);
+}
+
+function newCol(t){return{t,lv:null,bb:0,ba:0,buy:0,sell:0,bpv:0,spv:0,cvd}}
+function trade(d){
+  const p=+d.p,q=+d.q;lastTrade=p;
+  if(!cur)cur=newCol(Date.now());
+  if(d.m){cur.sell+=q;cur.spv+=p*q;cvd-=q}else{cur.buy+=q;cur.bpv+=p*q;cvd+=q}
+}
+function best(){let bb=-Infinity,ba=Infinity;for(const p of book.b.keys()){const v=+p;if(v>bb)bb=v}for(const p of book.a.keys()){const v=+p;if(v<ba)ba=v}return[bb,ba]}
+function mid(){const[bb,ba]=best();if(isFinite(bb)&&isFinite(ba))return(bb+ba)/2;return lastTrade}
+
+function tick(){
+  if(paused||!synced)return;
+  if(autoB&&cols.length%30===0){const m=mid();if(m)bucket=nice(m*0.0001)}
+  const c=cur||newCol(Date.now());cur=null;c.t=Date.now();c.cvd=cvd;
+  const[bb,ba]=best();c.bb=bb;c.ba=ba;
+  const m=mid();if(!m)return;
+  const lo=m*0.97,hi=m*1.03,lv=new Map();
+  for(const side of ['b','a'])for(const [p,q] of book[side]){const v=+p;if(v<lo||v>hi)continue;const k=Math.floor(v/bucket);lv.set(k,(lv.get(k)||0)+q)}
+  c.lv=lv;c.bk=bucket;
+  cols.push(c);if(cols.length>MAXC)cols.shift();
+}
+
+function color(x){
+  x=Math.max(0,Math.min(1,x));
+  const st=[[0,[11,14,20]],[.25,[22,52,110]],[.5,[20,150,190]],[.75,[255,196,40]],[1,[255,255,240]]];
+  for(let i=1;i<st.length;i++)if(x<=st[i][0]){const[a,ca]=st[i-1],[b,cb]=st[i],t=(x-a)/(b-a);return`rgb(${ca.map((v,j)=>Math.round(v+(cb[j]-v)*t)).join(',')})`}
+  return'#fff';
+}
+
+let W=0,H=0,dpr=1;
+function size(){dpr=window.devicePixelRatio||1;W=wrap.clientWidth;H=wrap.clientHeight;cv.width=W*dpr;cv.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0)}
+new ResizeObserver(size).observe(wrap);size();
+
+let view=null;
+function draw(){
+  requestAnimationFrame(draw);
+  ctx.fillStyle='#0b0e14';ctx.fillRect(0,0,W,H);
+  const sm=W<600,axisW=sm?62:80,bookW=sm?56:110,cvdH=sm?56:70,plotW=W-axisW-bookW,plotH=H-cvdH-18;
+  if(plotW<50||!cols.length){ctx.fillStyle='#8a93a6';ctx.font='14px system-ui';ctx.fillText(synced?'Đang gom dữ liệu, chờ vài giây…':'Bấm "Kết nối" để bắt đầu',20,60);return}
+  const cw=+$('cw').value,n=Math.min(cols.length,Math.floor(plotW/cw)),vis=cols.slice(-n);
+  let pmin=Infinity,pmax=-Infinity;
+  for(const c of vis){if(isFinite(c.bb)){pmin=Math.min(pmin,c.bb);pmax=Math.max(pmax,c.bb)}if(isFinite(c.ba)){pmin=Math.min(pmin,c.ba);pmax=Math.max(pmax,c.ba)}}
+  const m=mid()||vis[vis.length-1].bb;
+  if(!isFinite(pmin)){pmin=m;pmax=m}
+  const span=Math.max(pmax-pmin,m*0.003),pad=span*0.35;pmin-=pad;pmax+=pad;
+  const y=p=>plotH-(p-pmin)/(pmax-pmin)*plotH,x0=plotW-n*cw;
+  view={pmin,pmax,plotH,plotW,cw,x0,vis,n};
+  const sizes=[];const lastLv=vis[vis.length-1].lv;
+  for(const [k,q] of lastLv){const p=k*vis[vis.length-1].bk;if(p>=pmin&&p<=pmax)sizes.push(q)}
+  sizes.sort((a,b)=>a-b);
+  const ref=sizes.length?sizes[Math.min(sizes.length-1,Math.floor(sizes.length*0.995))]:1;
+  const gain=+$('ct').value/8;
+  for(let i=0;i<n;i++){
+    const c=vis[i],xx=x0+i*cw,bh=Math.max(1,c.bk/(pmax-pmin)*plotH);
+    for(const [k,q] of c.lv){const p=k*c.bk;if(p<pmin-c.bk||p>pmax)continue;const v=Math.sqrt(q*gain/ref);if(v<0.08)continue;ctx.fillStyle=color(v);ctx.fillRect(xx,y(p+c.bk),cw+0.5,bh+0.5)}
+  }
+  ctx.lineWidth=1.5;
+  for(const [key,col] of [['bb','#22c58b'],['ba','#ff4d5e']]){ctx.strokeStyle=col;ctx.beginPath();let st=false;for(let i=0;i<n;i++){const v=vis[i][key];if(!isFinite(v)){st=false;continue}const xx=x0+i*cw+cw/2,yy=y(v);st?ctx.lineTo(xx,yy):ctx.moveTo(xx,yy);st=true}ctx.stroke()}
+  let vmax=0;for(const c of vis)vmax=Math.max(vmax,c.buy,c.sell);
+  const minB=+$('mb').value||0,rmax=Math.max(10,cw*4);
+  for(let i=0;i<n;i++){const c=vis[i],xx=x0+i*cw+cw/2;
+    for(const [q,pv,col] of [[c.buy,c.bpv,'rgba(34,197,139,.75)'],[c.sell,c.spv,'rgba(255,77,94,.75)']]){
+      if(q<=0||q<minB||!vmax)continue;const r=Math.max(1.5,Math.sqrt(q/vmax)*rmax);
+      ctx.fillStyle=col;ctx.beginPath();ctx.arc(xx,y(pv/q),r,0,7);ctx.fill();
+      if(r>9){ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=1;ctx.stroke()}
+    }}
+  const bx=plotW+axisW;ctx.fillStyle='#121722';ctx.fillRect(plotW,0,axisW+bookW,H);
+  const prof=new Map();for(const side of ['b','a'])for(const [p,q] of book[side]){const v=+p;if(v<pmin||v>pmax)continue;const k=Math.floor(v/bucket);const o=prof.get(k)||{b:0,a:0};o[side]+=q;prof.set(k,o)}
+  let pm=0;for(const o of prof.values())pm=Math.max(pm,o.b+o.a);
+  const bh=Math.max(1,bucket/(pmax-pmin)*plotH);
+  for(const [k,o] of prof){const p=k*bucket,yy=y(p+bucket);
+    if(o.b){ctx.fillStyle='rgba(34,197,139,.6)';ctx.fillRect(bx,yy,o.b/pm*(bookW-6),Math.max(1,bh-0.5))}
+    if(o.a){ctx.fillStyle='rgba(255,77,94,.6)';ctx.fillRect(bx,yy,o.a/pm*(bookW-6),Math.max(1,bh-0.5))}}
+  ctx.fillStyle='#8a93a6';ctx.font='11px system-ui';ctx.textAlign='left';
+  const step=nice((pmax-pmin)/8);for(let p=Math.ceil(pmin/step)*step;p<pmax;p+=step){const yy=y(p);ctx.fillText(fmt(p,Math.max(0,-Math.floor(Math.log10(step)))),plotW+6,yy+4);ctx.fillStyle='#1b2230';ctx.fillRect(0,yy,plotW,1);ctx.fillStyle='#8a93a6'}
+  const lp=lastTrade||m;ctx.fillStyle='#ffb020';ctx.fillRect(plotW+2,y(lp)-9,axisW-4,18);ctx.fillStyle='#111';ctx.font='bold 11px system-ui';ctx.fillText(fmt(lp,priceDec),plotW+6,y(lp)+4);
+  ctx.fillStyle='#8a93a6';ctx.font='11px system-ui';ctx.fillText(sm?'Sổ lệnh':'Sổ lệnh hiện tại',bx+4,12);
+  const top=plotH+18,cy0=H-4;ctx.fillStyle='#0e131c';ctx.fillRect(0,top,plotW,cvdH-18);
+  let cmin=Infinity,cmax=-Infinity;for(const c of vis){cmin=Math.min(cmin,c.cvd);cmax=Math.max(cmax,c.cvd)}if(cmax===cmin){cmax+=1;cmin-=1}
+  ctx.strokeStyle='#ffb020';ctx.lineWidth=1.2;ctx.beginPath();vis.forEach((c,i)=>{const xx=x0+i*cw+cw/2,yy=cy0-(c.cvd-cmin)/(cmax-cmin)*(cvdH-26);i?ctx.lineTo(xx,yy):ctx.moveTo(xx,yy)});ctx.stroke();
+  ctx.fillStyle='#8a93a6';ctx.fillText((sm?'CVD: ':'CVD (mua chủ động − bán chủ động, tính từ lúc mở): ')+fq(cvd),6,top+12);
+  ctx.textAlign='left';const t0=vis[0].t,t1=vis[vis.length-1].t;if(x0<plotW-320)ctx.fillText(new Date(t0).toLocaleTimeString(),x0+4,plotH+13);ctx.textAlign='right';ctx.fillText(new Date(t1).toLocaleTimeString()+' · bước giá '+bucket,plotW-4,plotH+13);ctx.textAlign='left';
+  if(mouse&&mouse.x<plotW&&mouse.y<plotH){ctx.strokeStyle='rgba(255,255,255,.35)';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,mouse.y);ctx.lineTo(plotW,mouse.y);ctx.moveTo(mouse.x,0);ctx.lineTo(mouse.x,plotH);ctx.stroke();ctx.setLineDash([])}
+}
+requestAnimationFrame(draw);
+
+function hover(e){const r=wrap.getBoundingClientRect();mouse={x:e.clientX-r.left,y:e.clientY-r.top};
+  if(!view||mouse.x>view.plotW||mouse.y>view.plotH){tip.style.display='none';return}
+  const p=view.pmin+(view.plotH-mouse.y)/view.plotH*(view.pmax-view.pmin);const i=Math.floor((mouse.x-view.x0)/view.cw);const c=view.vis[i];
+  if(!c){tip.style.display='none';return}
+  const k=Math.floor(p/c.bk),q=c.lv.get(k)||0;
+  tip.innerHTML='';const lines=[`Giá ${fmt(k*c.bk,priceDec)} – ${fmt((k+1)*c.bk,priceDec)}`,`Lệnh chờ: ${fq(q)}`,`Khớp mua ${fq(c.buy)} · bán ${fq(c.sell)}`,new Date(c.t).toLocaleTimeString()];
+  for(const l of lines){const d=document.createElement('div');d.textContent=l;tip.appendChild(d)}
+  tip.style.display='block';tip.style.left=Math.max(0,Math.min(mouse.x+14,view.plotW-170))+'px';tip.style.top=Math.max(0,mouse.y-90)+'px'}
+wrap.addEventListener('mousemove',hover);
+let tt=null;
+wrap.addEventListener('touchstart',e=>{hover(e.touches[0]);clearTimeout(tt)},{passive:true});
+wrap.addEventListener('touchmove',e=>{hover(e.touches[0])},{passive:true});
+wrap.addEventListener('touchend',()=>{tt=setTimeout(()=>{mouse=null;tip.style.display='none'},2500)});
+wrap.addEventListener('mouseleave',()=>{mouse=null;tip.style.display='none'});
+const KEYS=['mk','sym','cm','cw','ct','mb'];
+try{const sv=JSON.parse(localStorage.getItem('hm-set')||'{}');for(const k of KEYS)if(sv[k]!=null)$(k).value=sv[k]}catch(e){}
+function save(){try{const o={};for(const k of KEYS)o[k]=$(k).value;localStorage.setItem('hm-set',JSON.stringify(o))}catch(e){}}
+for(const k of KEYS)$(k).addEventListener('change',save);
+$('cfg').onclick=()=>$('ctl').classList.toggle('open');
+let wl=null;async function wake(){try{if('wakeLock' in navigator&&document.visibilityState==='visible')wl=await navigator.wakeLock.request('screen')}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'){wake();if(!ws||ws.readyState>1)connect()}});
+wrap.addEventListener('click',wake,{once:true});
+if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+$('go').onclick=()=>{save();connect();$('ctl').classList.remove('open')};
+$('sym').addEventListener('keydown',e=>{if(e.key==='Enter')connect()});
+$('mk').onchange=connect;
+$('bk').onchange=()=>{autoB=$('bk').value==='0';bucket=autoB?nice((mid()||1)*0.0001):+$('bk').value};
+$('cm').onchange=()=>{if(ws){clearInterval(timer);const my=gen;timer=setInterval(()=>{if(my===gen)tick()},+$('cm').value)}};
+$('ps').onclick=()=>{paused=!paused;$('ps').textContent=paused?'Chạy tiếp':'Tạm dừng';$('ps').classList.toggle('on',paused)};
+connect();
+}
+</script>
+</body>
+</html>
